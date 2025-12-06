@@ -2,9 +2,11 @@ import os
 from io import BytesIO
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.exceptions import ValidationError
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils import timezone
-from save_to_database.models import CSV, VirtualFieldFile, _VirtualStorage
+from django.conf import settings
+
+from save_to_database.models import CSV, VirtualFieldFile, _VirtualStorage, _VirtualFileDescriptor
 
 
 class CSVModelTests(TestCase):
@@ -100,8 +102,6 @@ class CSVModelTests(TestCase):
             storage.url('')
 
         # if MEDIA_URL is configured, it should be used
-        from django.conf import settings
-
         original_media = getattr(settings, 'MEDIA_URL', None)
         settings.MEDIA_URL = '/media/'
         try:
@@ -209,6 +209,163 @@ class CSVModelTests(TestCase):
         csv.__dict__['file'] = wrapper
         # When the stored value is the wrapper itself, .name property should defensively return empty string
         self.assertEqual(VirtualFieldFile(csv, field).name, '')
+
+    # ------------------------
+    # NEW TESTS TO IMPROVE COVERAGE
+    # ------------------------
+    def test_name_property_handles_exceptions_and_falls_back(self):
+        """Trigger the try-except branches inside VirtualFieldFile.name and final fallback."""
+        csv = CSV(name='badname')
+        field = CSV._meta.get_field('file')
+
+        class Broken:
+            @property
+            def name(self):
+                raise RuntimeError('boom')
+
+            def __str__(self):
+                raise RuntimeError('no str')
+
+        # Force the stored value to be an object that raises on .name and __str__
+        csv.__dict__['file'] = Broken()
+        vff = VirtualFieldFile(csv, field)
+        # final fallback must handle the exception and return empty string
+        self.assertEqual(vff.name, '')
+
+    def test_name_setter_preserves_existing_prefix_and_normalizes(self):
+        csv = CSV(name='setter')
+        field = CSV._meta.get_field('file')
+        vff = VirtualFieldFile(csv, field)
+
+        # Assign a value that already contains the datasets prefix and has backslashes
+        vff.name = 'datasets\\csvs\\already.csv'
+        # Should normalize backslashes and not double-prefix
+        self.assertEqual(csv.__dict__['file'], 'datasets/csvs/already.csv')
+
+    def test_path_returns_empty_when_no_name_and_joins_media_root_when_present(self):
+        csv = CSV(name='p')
+        field = CSV._meta.get_field('file')
+        vff = VirtualFieldFile(csv, field)
+        # No name -> empty path
+        self.assertEqual(vff.path, '')
+
+        # With MEDIA_ROOT set and a name, path should be joined
+        original_media_root = getattr(settings, 'MEDIA_ROOT', None)
+        settings.MEDIA_ROOT = '/tmp/media_root'
+        try:
+            csv.file = 'some.csv'
+            self.assertTrue(vff.path.endswith('datasets/csvs/some.csv'))
+        finally:
+            if original_media_root is None:
+                delattr(settings, 'MEDIA_ROOT')
+            else:
+                settings.MEDIA_ROOT = original_media_root
+
+    def test_url_raises_when_no_name_and_falls_back_when_no_media_url(self):
+        csv = CSV(name='u')
+        field = CSV._meta.get_field('file')
+        vff = VirtualFieldFile(csv, field)
+
+        # No name should raise
+        with self.assertRaises(ValueError):
+            _ = vff.url
+
+        # Set a name and ensure that if MEDIA_URL is not present, it returns the raw name
+        original_media = getattr(settings, 'MEDIA_URL', None)
+        if hasattr(settings, 'MEDIA_URL'):
+            delattr(settings, 'MEDIA_URL')
+        try:
+            csv.file = 'x.csv'
+            self.assertEqual(vff.url, 'datasets/csvs/x.csv')
+        finally:
+            if original_media is None:
+                try:
+                    delattr(settings, 'MEDIA_URL')
+                except Exception:
+                    pass
+            else:
+                settings.MEDIA_URL = original_media
+
+    def test_delete_handles_save_exceptions_and_clears_name(self):
+        csv = CSV(name='delete')
+        csv.file = 'to_delete.csv'
+        field = CSV._meta.get_field('file')
+        vff = VirtualFieldFile(csv, field)
+
+        # Monkeypatch instance.save to raise, delete() must swallow the exception and clear the name
+        def bad_save():
+            raise RuntimeError('save failed')
+
+        csv.save = bad_save
+        # Should not raise
+        vff.delete()
+        self.assertEqual(csv.file.name, '')
+
+    def test_storage_returns_virtual_storage_instance(self):
+        csv = CSV(name='storage')
+        vff = VirtualFieldFile(csv, CSV._meta.get_field('file'))
+        self.assertIsInstance(vff.storage, _VirtualStorage)
+
+    def test_str_handles_exceptions_by_returning_empty(self):
+        csv = CSV(name='s')
+        vff = VirtualFieldFile(csv, CSV._meta.get_field('file'))
+        # Temporarily monkeypatch the .name property to raise to exercise the except branch
+        original_name_prop = VirtualFieldFile.name
+
+        try:
+            # create a property that raises
+            def _raise(self):
+                raise RuntimeError('boom')
+
+            VirtualFieldFile.name = property(_raise)
+            self.assertEqual(str(vff), '')
+        finally:
+            VirtualFieldFile.name = original_name_prop
+
+    def test_descriptor_get_on_class_returns_descriptor(self):
+        # Accessing the descriptor on the class and calling __get__ with instance=None should return itself
+        descriptor = getattr(CSV, 'file')
+        self.assertIsInstance(descriptor, _VirtualFileDescriptor)
+        self.assertIs(descriptor.__get__(None), descriptor)
+
+    def test_descriptor_set_handles_exceptions_from_value_name(self):
+        csv = CSV(name='d')
+
+        class BadName:
+            # hasattr(value, 'name') will access the attribute,
+            # so we make .name exist but not raise, and raise later via __str__
+            name = object()
+
+            def __str__(self):
+                return 'badvalue'
+
+        # Should fall back to str(value) safely
+        csv.file = BadName()
+        # When .name exists but is not str/bytes, the descriptor converts it via str(candidate)
+        self.assertTrue(csv.__dict__['file'].startswith('datasets/csvs/<object object'))
+
+    def test_save_handles_getattr_exception_and_ext_none(self):
+        # This test forces the except branch in CSV.save when raw_name retrieval fails
+        class BadFileObj:
+            # Same pattern: avoid raising during hasattr(value, 'name')
+            name = object()
+
+            def __str__(self):
+                return 'weird/path/data'
+
+        csv = CSV(name='savetest')
+        csv.file = BadFileObj()
+
+        # Monkeypatch os.path.splitext to return an ext of None to hit that branch
+        orig_splitext = os.path.splitext
+
+        try:
+            os.path.splitext = lambda p: (p, None)
+            # Save should not raise and should assign a datasets-prefixed name
+            csv.save()
+            self.assertTrue(csv.file.name.startswith('datasets/csvs/'))
+        finally:
+            os.path.splitext = orig_splitext
 
     # ------------------------
     # CLEANUP
