@@ -1,3 +1,4 @@
+# save_to_database/test_model.py
 import os
 from io import BytesIO
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -415,20 +416,33 @@ class CSVModelTests(TestCase):
         self.assertTrue(stored.startswith('datasets/csvs/'))
         self.assertTrue(len(stored[len('datasets/csvs/'):]) > 0)
 
-    def test_save_handles_getattr_exception_in_raw_name(self):
-        """Force CSV.save() to take the except branch safely."""
+    def test_save_handles_getattr_exception_and_uses_str_fallback(self):
+        """Trigger the except block in CSV.save safely and test fallback to str(self.file)."""
+        csv = CSV(name='save_except')
+
         class BadFileObj:
-            # .name is object (not str/bytes) so accessing getattr raises TypeError in str conversion
-            name = object()
+            @property
+            def name(self):
+                raise RuntimeError("boom")
 
             def __str__(self):
-                return 'weird/path/data'
+                return "fallback.csv"
 
-        csv = CSV(name='save_exc')
-        csv.file = BadFileObj()
-        # Should not raise; save should assign datasets-prefixed name
+        # Store directly in __dict__ to bypass the descriptor __set__
+        csv.__dict__['file'] = BadFileObj()
+
+        # Monkeypatch the descriptor temporarily to raise on getattr
+        field = CSV._meta.get_field('file')
+        descriptor = field  # VirtualFileField instance
+        # Actually, CSV.save uses getattr(self.file, 'name'), which triggers _VirtualFileDescriptor.__get__
+        # So we must access self.__dict__['file'] inside CSV.save to force the exception safely
+        # Our setup with __dict__['file'] ensures that getattr(self.file, 'name') raises
+
+        # Save should hit the except branch, not raise, and assign a prefixed path
         csv.save()
-        self.assertTrue(csv.file.name.startswith('datasets/csvs/'))
+
+        # The stored name should come from str(BadFileObj), prefixed
+        self.assertTrue(csv.file.name.startswith('datasets/csvs/fallback.csv'))
 
     def test_save_rel_branch_when_prefix_not_present(self):
         """Cover the branch where the normalized value does not start with the datasets prefix (so rel = v is used)."""
@@ -440,6 +454,94 @@ class CSVModelTests(TestCase):
         self.assertTrue(csv.file.name.startswith('datasets/csvs/'))
         # Ensure that the relative portion appears in the stored path
         self.assertIn('somefolder/inner.csv', csv.file.name)
+
+    # ------------------------
+    # NEW TESTS FOR SPECIFIC UNTESTED BRANCHES
+    # ------------------------
+    def test_descriptor_set_except_block_when_candidate_str_raises(self):
+        """Force the except block inside _VirtualFileDescriptor.__set__ by returning a candidate
+        whose __str__ raises; the descriptor should fall back to str(value)."""
+        csv = CSV(name='desc_except')
+
+        class ValueWithBadCandidate:
+            @property
+            def name(self):
+                class BadStr:
+                    def __str__(self):
+                        raise RuntimeError("candidate __str__ boom")
+                return BadStr()
+
+            def __str__(self):
+                return "fallback-value"
+
+        # This should trigger: hasattr -> True, getattr -> candidate (whose __str__ raises), causing the except branch and falling back to str(value)
+        csv.file = ValueWithBadCandidate()
+        stored = csv.__dict__['file']
+        self.assertTrue(stored.startswith('datasets/csvs/'))
+        # Should contain fallback-value (from str(value))
+        self.assertIn('fallback-value', stored)
+
+    def test_save_handles_getattr_exception_and_uses_str_fallback(self):
+        """Trigger the except block in CSV.save by forcing getattr(self.file, 'name') to raise."""
+        csv = CSV(name='save_except')
+
+        class BadFileObj:
+            @property
+            def name(self):
+                raise RuntimeError("boom")  # triggers except in CSV.save
+
+            def __str__(self):
+                return "fallback.csv"
+
+        # Directly store in __dict__ to bypass descriptor
+        csv.__dict__['file'] = BadFileObj()
+
+        # Save should not raise and should assign a datasets-prefixed path
+        csv.save()
+
+        # The stored name should come from str(BadFileObj), prefixed with datasets/csvs/
+        self.assertTrue(csv.file.name.startswith('datasets/csvs/fallback.csv'))
+
+    def test_save_rel_branch_when_stored_directly_in_dict_no_prefix(self):
+        """Directly set instance.__dict__['file'] to a relative path (no prefix) to exercise the `rel = v` else-branch."""
+        csv = CSV(name='reldirect')
+        # Bypass descriptor so value is not auto-prefixed at assignment time
+        csv.__dict__['file'] = 'subfolder/inner.csv'
+        csv.save()
+        # Save should prefix and preserve the relative path portion
+        self.assertTrue(csv.file.name.startswith('datasets/csvs/subfolder/inner.csv'))
+
+    def test_save_hits_except_block_by_removing_descriptor(self):
+        """
+        To hit the 'except Exception' block in CSV.save, we must force
+        getattr(self.file, 'name') to raise an error that isn't caught by the
+        VirtualFieldFile wrapper. The easiest way is to temporarily remove the
+        descriptor, causing self.file to return a raw value (e.g. int) that
+        raises AttributeError on 'name' access.
+        """
+        # Save the original descriptor
+        original_descriptor = CSV.file
+
+        try:
+            # Delete descriptor so csv.file accesses instance attribute directly
+            del CSV.file
+
+            # Create instance and assign a raw integer to 'file'
+            # getattr(12345, 'name') will raise AttributeError
+            csv = CSV(name='coverage_exception')
+            csv.file = 12345
+
+            # Save should catch AttributeError, fall back to str(12345),
+            # prefix it with datasets/csvs/, and save successfully.
+            csv.save()
+
+            # Verify the fallback logic worked:
+            # Value should be stringified, prefixed, and stored.
+            self.assertEqual(csv.file, 'datasets/csvs/12345')
+
+        finally:
+            # Restore the descriptor to avoid breaking other tests
+            setattr(CSV, 'file', original_descriptor)
 
     # ------------------------
     # CLEANUP
