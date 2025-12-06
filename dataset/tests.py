@@ -1151,6 +1151,15 @@ class DatasetFileManagementTests(TestCase):
         result = match_existing_directory_case("nonexistent/subdir")
         self.assertEqual(result, "nonexistent/subdir")
 
+    def test_match_existing_directory_case_skip_short_fp(self):
+        from .views import match_existing_directory_case
+        # Create a DB entry that is exactly the search prefix (short path)
+        # This will produce an fp whose length is <= sp_len and trigger the `continue` branch
+        CSV.objects.create(name="root_marker", file="datasets/csvs/")
+        # Calling with a multi-segment target should return the provided path unchanged
+        result = match_existing_directory_case("Some/Path")
+        self.assertEqual(result, "Some/Path")
+
     # Test for get_serializer_context
     def test_csvfile_retrieve_destroy_get_serializer_context(self):
         self._login(self.researcher)
@@ -1175,6 +1184,22 @@ class DatasetFileManagementTests(TestCase):
             self.assertIn(del_resp.status_code, (200, 204))
             self.assertFalse(CSV.objects.filter(pk=obj_id).exists())
 
+    def test_retrieve_destroy_ignores_storage_and_supabase_exceptions(self):
+        # Create an object with both a file name and uploaded_url, then force
+        # storage.delete and delete_supabase_file to raise so both except
+        # branches in perform_destroy are executed.
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="both", file="datasets/csvs/both.csv", uploaded_url="http://example.com/both.csv")
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
+
+        # Patch the instance's storage.delete to raise and also patch supabase delete
+        with mock.patch.object(obj.file.storage, 'delete', side_effect=Exception("storage fail")):
+            with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
+                resp = self.client.delete(detail_url)
+                self.assertIn(resp.status_code, (200, 204))
+        # Ensure DB record removed despite both exceptions
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())
+
     # Test for CSVFileMoveView invalid target_dir
     def test_csvfile_move_invalid_target_dir(self):
         self._login(self.researcher)
@@ -1196,6 +1221,18 @@ class DatasetFileManagementTests(TestCase):
         resp = self.client.post(move_url, {"target_dir": ""})
         self.assertEqual(resp.status_code, 200)
         # Should return serializer data
+
+    def test_csvfile_move_same_location_exact_match(self):
+        # Create an object whose stored path exactly matches what the view will compute
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="exact", file="datasets/csvs/exact.csv")
+        move_url = reverse("csvfile_move", kwargs={"pk": obj.id})
+        # Move to root (empty target_dir) -> new_path will be datasets/csvs/exact.csv
+        resp = self.client.post(move_url, {"target_dir": ""})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        # Serializer should return data for the same object
+        self.assertEqual(data.get("id"), obj.id)
 
     # Test for FolderMoveView invalid target_dir
     def test_folder_move_invalid_target_dir(self):
@@ -1257,6 +1294,19 @@ class DatasetFileManagementTests(TestCase):
         resp = self.client.post(rename_url, {"new_name": "test.csv"})
         self.assertEqual(resp.status_code, 200)
         # Should return serializer data
+
+    def test_csvfile_rename_same_name_exact_match(self):
+        # Create an object whose stored path exactly matches the new_path to guarantee branch
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="same", file="datasets/csvs/same.csv")
+        rename_url = reverse("csvfile_rename", kwargs={"pk": obj.id})
+        resp = self.client.post(rename_url, {"new_name": "same.csv"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data.get("id"), obj.id)
+        # Ensure DB path still the same
+        obj.refresh_from_db()
+        self.assertEqual(obj.file.name, "datasets/csvs/same.csv")
 
     # Test for FolderRenameView validate new_name
     def test_folder_rename_invalid_new_name(self):
@@ -1407,3 +1457,72 @@ class DatasetFileManagementTests(TestCase):
             self.assertFalse(result)
             # Check that logger.debug was called for empty path
             mock_logger.debug.assert_called_with("Could not determine storage path from uploaded_url=%r", "http://example.com/storage/v1/object/public/bucket/")
+
+    def test_csvfile_retrieve_destroy_both_storage_and_supabase_exceptions(self):
+        """
+        Ensure both except branches in CSVFileRetrieveDestroyView.perform_destroy run:
+        - storage.delete(...) raises -> storage except block
+        - delete_supabase_file(...) raises -> supabase except block
+        """
+        self._login(self.researcher)
+
+        # Create an object with file and uploaded_url
+        obj = CSV.objects.create(
+            name="broken",
+            file="datasets/csvs/broken.csv",
+            uploaded_url="http://example.com/broken.csv"
+        )
+
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
+
+        # Patch the storage delete used by the instance (class-level) to raise,
+        # and patch the symbol used by the view (dataset.views.delete_supabase_file)
+        with mock.patch.object(
+            obj.file.storage.__class__,
+            "delete",
+            side_effect=Exception("storage delete failed"),
+        ), mock.patch(
+            "dataset.views.delete_supabase_file",
+            side_effect=Exception("supabase delete failed"),
+        ):
+            resp = self.client.delete(detail_url)
+            self.assertIn(resp.status_code, (200, 204))
+
+        # DB record must still be removed
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())
+
+
+    def test_folder_delete_supabase_exception_only(self):
+        """
+        Ensure the except block in FolderDeleteView around delete_supabase_file(...) runs.
+        Patch the function where the view references it (dataset.views.delete_supabase_file).
+        """
+        self._login(self.researcher)
+
+        # Upload a file and place it inside a folder so folder delete will find it
+        upload = self._upload_csv("folder_fail.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/folder_fail/folder_fail.csv"
+        obj.uploaded_url = "http://example.com/folder_fail.csv"
+        obj.save()
+
+        delete_url = reverse("folder_delete")
+
+        # Patch the function name in dataset.views (where the view calls it)
+        with mock.patch(
+            "dataset.views.delete_supabase_file",
+            side_effect=Exception("supabase failure"),
+        ):
+            resp = self.client.delete(
+                delete_url,
+                json.dumps({"source_dir": "folder_fail"}),
+                content_type="application/json",
+            )
+
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertIn("deleted_files", data)
+            self.assertIn(obj.id, data["deleted_files"])
+
+        # DB record should have been removed regardless of supabase failure
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())
