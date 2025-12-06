@@ -1372,3 +1372,38 @@ class DatasetFileManagementTests(TestCase):
         }):
             result = delete_supabase_file("http://example.com/file.csv")
             self.assertFalse(result)
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    def test_delete_supabase_file_fallback_remove_first_segment(self, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_client = mock.Mock()
+        mock_storage = mock.Mock()
+        mock_client.storage.from_.return_value.remove.return_value = {"status": "success"}
+        mock_create_client.return_value = mock_client
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            # URL with marker but tail does not start with bucket/, triggering fallback
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/other_bucket/path/file.csv")
+            self.assertTrue(result)
+            # Check that remove was called with the path after removing first segment
+            mock_client.storage.from_.assert_called_with("bucket")
+            mock_client.storage.from_().remove.assert_called_with(["path/file.csv"])
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    @mock.patch('dataset.utility.supabase_delete.logger')
+    def test_delete_supabase_file_empty_path_debug(self, mock_logger, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_create_client.return_value = mock.Mock()
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            # URL that results in empty path after processing
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/")
+            self.assertFalse(result)
+            # Check that logger.debug was called for empty path
+            mock_logger.debug.assert_called_with("Could not determine storage path from uploaded_url=%r", "http://example.com/storage/v1/object/public/bucket/")
