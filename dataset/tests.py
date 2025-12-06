@@ -876,11 +876,20 @@ class DatasetFileManagementTests(TestCase):
             self._storage_move(src1, dest_name1)
         obj1.file.name = dest_name1
         obj1.save()
-        
-        # Create a file with same name as folder (without extension) - but the view checks for exact match
-        target_file_path = "datasets/csvs/source"  # This is what the view checks for
-        CSV.objects.create(name="source", file=target_file_path)
-        
+
+        # Create a file with same name as folder (without extension)
+        # Bypass the save() method's duplicate detection by using update_or_create
+        target_file_path = "datasets/csvs/source"
+        # First create with a different name to avoid duplicate detection
+        conflict_obj, created = CSV.objects.update_or_create(
+            name="source",
+            defaults={'file': 'datasets/csvs/temp'}
+        )
+        # Then directly update the file field without calling save()
+        conflict_obj.file.name = target_file_path
+        CSV.objects.filter(pk=conflict_obj.pk).update(file=target_file_path)
+        conflict_obj.refresh_from_db()
+
         # Now try to move folder to root where "source" file exists
         move_resp = self.client.post(self.folder_move_url, {"source_dir": source_dir, "target_dir": ""})
         self.assertEqual(move_resp.status_code, 400)
