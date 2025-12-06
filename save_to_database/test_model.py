@@ -368,6 +368,80 @@ class CSVModelTests(TestCase):
             os.path.splitext = orig_splitext
 
     # ------------------------
+    # COVERAGE-GAP TESTS (targeting previously untested lines)
+    # ------------------------
+    def test_name_property_returns_candidate_from_value_name(self):
+        """If the stored object has a .name that is str/bytes, that candidate is returned."""
+        csv = CSV(name='candidate_test')
+        field = CSV._meta.get_field('file')
+
+        class ObjWithName:
+            name = 'inner.csv'
+
+        csv.__dict__[field.attname] = ObjWithName()
+        vff = VirtualFieldFile(csv, field)
+        # This exercises the branch: candidate = getattr(stored, "name", None); if isinstance(candidate, (str, bytes)): return candidate
+        self.assertEqual(vff.name, 'inner.csv')
+
+        # Also ensure bytes name returns bytes (rare but covered)
+        class ObjWithBytesName:
+            name = b'bytesname.csv'
+
+        csv.__dict__[field.attname] = ObjWithBytesName()
+        self.assertEqual(vff.name, b'bytesname.csv')
+
+    def test_name_setter_prefixes_when_missing(self):
+        """Ensure the name setter adds the datasets prefix when missing and normalizes slashes."""
+        csv = CSV(name='setter_missing')
+        field = CSV._meta.get_field('file')
+        vff = VirtualFieldFile(csv, field)
+
+        # Assign a plain filename (no prefix) and with backslashes
+        vff.name = '\\plain\\no_prefix.csv'
+        # Should normalize and prefix
+        self.assertEqual(csv.__dict__[field.attname], 'datasets/csvs/plain/no_prefix.csv')
+
+    def test_descriptor_set_handles_getattr_raising(self):
+        """Trigger the except branch inside _VirtualFileDescriptor.__set__ safely."""
+        csv = CSV(name='desc_getattr')
+
+        class NameRaises:
+            # .name exists but is not str/bytes; forces str(candidate) branch
+            name = object()
+
+        csv.file = NameRaises()
+        stored = csv.__dict__['file']
+        # Stored value must be prefixed and non-empty after prefix
+        self.assertTrue(stored.startswith('datasets/csvs/'))
+        self.assertTrue(len(stored[len('datasets/csvs/'):]) > 0)
+
+    def test_save_handles_getattr_exception_in_raw_name(self):
+        """Force CSV.save() to take the except branch safely."""
+        class BadFileObj:
+            # .name is object (not str/bytes) so accessing getattr raises TypeError in str conversion
+            name = object()
+
+            def __str__(self):
+                return 'weird/path/data'
+
+        csv = CSV(name='save_exc')
+        csv.file = BadFileObj()
+        # Should not raise; save should assign datasets-prefixed name
+        csv.save()
+        self.assertTrue(csv.file.name.startswith('datasets/csvs/'))
+
+    def test_save_rel_branch_when_prefix_not_present(self):
+        """Cover the branch where the normalized value does not start with the datasets prefix (so rel = v is used)."""
+        csv = CSV(name='reltest')
+        # assign a multi-part relative path that does NOT start with the prefix
+        csv.file = 'somefolder/inner.csv'
+        # Save must succeed and the stored filename must be prefixed
+        csv.save()
+        self.assertTrue(csv.file.name.startswith('datasets/csvs/'))
+        # Ensure that the relative portion appears in the stored path
+        self.assertIn('somefolder/inner.csv', csv.file.name)
+
+    # ------------------------
     # CLEANUP
     # ------------------------
     def tearDown(self):
