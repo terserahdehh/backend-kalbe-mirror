@@ -876,11 +876,20 @@ class DatasetFileManagementTests(TestCase):
             self._storage_move(src1, dest_name1)
         obj1.file.name = dest_name1
         obj1.save()
-        
-        # Create a file with same name as folder (without extension) - but the view checks for exact match
-        target_file_path = "datasets/csvs/source"  # This is what the view checks for
-        CSV.objects.create(name="source", file=target_file_path)
-        
+
+        # Create a file with same name as folder (without extension)
+        # Bypass the save() method's duplicate detection by using update_or_create
+        target_file_path = "datasets/csvs/source"
+        # First create with a different name to avoid duplicate detection
+        conflict_obj, created = CSV.objects.update_or_create(
+            name="source",
+            defaults={'file': 'datasets/csvs/temp'}
+        )
+        # Then directly update the file field without calling save()
+        conflict_obj.file.name = target_file_path
+        CSV.objects.filter(pk=conflict_obj.pk).update(file=target_file_path)
+        conflict_obj.refresh_from_db()
+
         # Now try to move folder to root where "source" file exists
         move_resp = self.client.post(self.folder_move_url, {"source_dir": source_dir, "target_dir": ""})
         self.assertEqual(move_resp.status_code, 400)
@@ -1025,9 +1034,495 @@ class DatasetFileManagementTests(TestCase):
         # Create a file with name "NEW_FOLDER"
         target_file_path = "datasets/csvs/NEW_FOLDER"
         CSV.objects.create(name="NEW_FOLDER", file=target_file_path)
-        
+
         # Rename folder to "NEW_FOLDER" (case-insensitive duplicate)
         rename_url = reverse("folder_rename")
         rename_resp = self.client.post(rename_url, {"source_dir": source_dir, "new_name": "NEW_FOLDER"})
         self.assertEqual(rename_resp.status_code, 400)
         self.assertIn("Berkas dengan nama ini sudah ada di direktori.", rename_resp.json()["detail"])
+
+    # Additional tests for 100% coverage
+
+    # Tests for is_valid_name return False cases
+    def test_is_valid_name_empty(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name(""))
+
+    def test_is_valid_name_dot(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("."))
+
+    def test_is_valid_name_dotdot(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name(".."))
+
+    def test_is_valid_name_null_byte(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("file\x00name"))
+
+    def test_is_valid_name_path_separator_forward(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("file/name"))
+
+    def test_is_valid_name_path_separator_back(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("file\\name"))
+
+    def test_is_valid_name_invalid_chars(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("file<name"))
+        self.assertFalse(is_valid_name("file>name"))
+        self.assertFalse(is_valid_name("file:name"))
+        self.assertFalse(is_valid_name('file"name'))
+        self.assertFalse(is_valid_name("file|name"))
+        self.assertFalse(is_valid_name("file?name"))
+        self.assertFalse(is_valid_name("file*name"))
+
+    def test_is_valid_name_ends_with_space(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("filename "))
+
+    def test_is_valid_name_ends_with_dot(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("filename."))
+
+    def test_is_valid_name_reserved_con(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("con"))
+        self.assertFalse(is_valid_name("CON.txt"))
+
+    def test_is_valid_name_reserved_prn(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("prn"))
+
+    def test_is_valid_name_reserved_aux(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("aux"))
+
+    def test_is_valid_name_reserved_nul(self):
+        from .views import is_valid_name
+        self.assertFalse(is_valid_name("nul"))
+
+    def test_is_valid_name_reserved_com(self):
+        from .views import is_valid_name
+        for i in range(1, 10):
+            self.assertFalse(is_valid_name(f"com{i}"))
+
+    def test_is_valid_name_reserved_lpt(self):
+        from .views import is_valid_name
+        for i in range(1, 10):
+            self.assertFalse(is_valid_name(f"lpt{i}"))
+
+    # Tests for is_valid_path return False cases
+    def test_is_valid_path_empty_component(self):
+        from .views import is_valid_path
+        self.assertFalse(is_valid_path("dir//subdir"))  # double slash
+
+    def test_is_valid_path_invalid_component(self):
+        from .views import is_valid_path
+        self.assertFalse(is_valid_path("dir/con/subdir"))
+
+    # Test for cleanup_orphaned_directory exception
+    def test_cleanup_orphaned_directory_exception(self):
+        from .views import cleanup_orphaned_directory
+        with mock.patch('shutil.rmtree', side_effect=Exception("rmtree fail")):
+            # Create a temp dir to test
+            temp_dir = os.path.join(settings.MEDIA_ROOT, 'test_orphaned')
+            os.makedirs(temp_dir, exist_ok=True)
+            cleanup_orphaned_directory(temp_dir)
+            # Should not raise, just pass
+
+    # Tests for match_existing_directory_case branches
+    def test_match_existing_directory_case_no_qs(self):
+        from .views import match_existing_directory_case
+        # No files in DB, should return original
+        result = match_existing_directory_case("new/dir")
+        self.assertEqual(result, "new/dir")
+
+    def test_match_existing_directory_case_no_child_names_continue_break(self):
+        self._login(self.researcher)
+        # Create a file in root
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/file.csv"
+        obj.save()
+        from .views import match_existing_directory_case
+        # target_dir with parts, but no subdirs under root
+        result = match_existing_directory_case("nonexistent/subdir")
+        self.assertEqual(result, "nonexistent/subdir")
+
+    def test_match_existing_directory_case_skip_short_fp(self):
+        from .views import match_existing_directory_case
+        # Create a DB entry that is exactly the search prefix (short path)
+        # This will produce an fp whose length is <= sp_len and trigger the `continue` branch
+        CSV.objects.create(name="root_marker", file="datasets/csvs/")
+        # Calling with a multi-segment target should return the provided path unchanged
+        result = match_existing_directory_case("Some/Path")
+        self.assertEqual(result, "Some/Path")
+
+    # Test for get_serializer_context
+    def test_csvfile_retrieve_destroy_get_serializer_context(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj_id})
+        resp = self.client.get(detail_url)
+        self.assertEqual(resp.status_code, 200)
+        # This calls get_serializer_context, which adds request
+
+    # Test for perform_destroy exception in supabase_delete
+    def test_perform_destroy_supabase_exception(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        obj = CSV.objects.get(pk=obj_id)
+        obj.uploaded_url = "http://example.com/file.csv"  # Set uploaded_url
+        obj.save()
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj_id})
+        with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
+            del_resp = self.client.delete(detail_url)
+            self.assertIn(del_resp.status_code, (200, 204))
+            self.assertFalse(CSV.objects.filter(pk=obj_id).exists())
+
+    def test_retrieve_destroy_ignores_storage_and_supabase_exceptions(self):
+        # Create an object with both a file name and uploaded_url, then force
+        # storage.delete and delete_supabase_file to raise so both except
+        # branches in perform_destroy are executed.
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="both", file="datasets/csvs/both.csv", uploaded_url="http://example.com/both.csv")
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
+
+        # Patch the instance's storage.delete to raise and also patch supabase delete
+        with mock.patch.object(obj.file.storage, 'delete', side_effect=Exception("storage fail")):
+            with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
+                resp = self.client.delete(detail_url)
+                self.assertIn(resp.status_code, (200, 204))
+        # Ensure DB record removed despite both exceptions
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())
+
+    # Test for CSVFileMoveView invalid target_dir
+    def test_csvfile_move_invalid_target_dir(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        move_url = reverse("csvfile_move", kwargs={"pk": obj_id})
+        resp = self.client.post(move_url, {"target_dir": "con/dir"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("target_dir tidak valid.", resp.json()["detail"])
+
+    # Test for CSVFileMoveView same location
+    def test_csvfile_move_same_location(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        obj = CSV.objects.get(pk=obj_id)
+        # Move to same dir (root)
+        move_url = reverse("csvfile_move", kwargs={"pk": obj_id})
+        resp = self.client.post(move_url, {"target_dir": ""})
+        self.assertEqual(resp.status_code, 200)
+        # Should return serializer data
+
+    def test_csvfile_move_same_location_exact_match(self):
+        # Create an object whose stored path exactly matches what the view will compute
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="exact", file="datasets/csvs/exact.csv")
+        move_url = reverse("csvfile_move", kwargs={"pk": obj.id})
+        # Move to root (empty target_dir) -> new_path will be datasets/csvs/exact.csv
+        resp = self.client.post(move_url, {"target_dir": ""})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        # Serializer should return data for the same object
+        self.assertEqual(data.get("id"), obj.id)
+
+    # Test for FolderMoveView invalid target_dir
+    def test_folder_move_invalid_target_dir(self):
+        self._login(self.researcher)
+        # Create folder
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/folder/file.csv"
+        obj.save()
+        move_resp = self.client.post(self.folder_move_url, {"source_dir": "folder", "target_dir": "con/dir"})
+        self.assertEqual(move_resp.status_code, 400)
+        self.assertIn("target_dir tidak valid.", move_resp.json()["detail"])
+
+    # Test for FolderDeleteView supabase exception
+    def test_folder_delete_supabase_exception(self):
+        self._login(self.researcher)
+        # Create files in dir
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/del_dir/file.csv"
+        obj.uploaded_url = "http://example.com/file.csv"
+        obj.save()
+        delete_url = reverse("folder_delete")
+        with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
+            delete_resp = self.client.delete(delete_url, json.dumps({"source_dir": "del_dir"}), content_type='application/json')
+            self.assertEqual(delete_resp.status_code, 200)
+            self.assertIn("deleted_files", delete_resp.json())
+
+    # Test for CSVFileRenameView invalid new_name
+    def test_csvfile_rename_invalid_new_name(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        rename_url = reverse("csvfile_rename", kwargs={"pk": obj_id})
+        resp = self.client.post(rename_url, {"new_name": "con"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("new_name tidak valid.", resp.json()["detail"])
+
+    # Test for CSVFileRenameView if dir_path
+    def test_csvfile_rename_with_dir_path(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        obj = CSV.objects.get(pk=obj_id)
+        obj.file.name = "datasets/csvs/subdir/test.csv"
+        obj.save()
+        rename_url = reverse("csvfile_rename", kwargs={"pk": obj_id})
+        resp = self.client.post(rename_url, {"new_name": "newname.csv"})
+        self.assertEqual(resp.status_code, 200)
+        obj.refresh_from_db()
+        self.assertIn("newname.csv", obj.file.name)
+
+    # Test for CSVFileRenameView same name
+    def test_csvfile_rename_same_name(self):
+        self._login(self.researcher)
+        upload = self._upload_csv("test.csv")
+        obj_id = upload.json()["id"]
+        rename_url = reverse("csvfile_rename", kwargs={"pk": obj_id})
+        resp = self.client.post(rename_url, {"new_name": "test.csv"})
+        self.assertEqual(resp.status_code, 200)
+        # Should return serializer data
+
+    def test_csvfile_rename_same_name_exact_match(self):
+        # Create an object whose stored path exactly matches the new_path to guarantee branch
+        self._login(self.researcher)
+        obj = CSV.objects.create(name="same", file="datasets/csvs/same.csv")
+        rename_url = reverse("csvfile_rename", kwargs={"pk": obj.id})
+        resp = self.client.post(rename_url, {"new_name": "same.csv"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data.get("id"), obj.id)
+        # Ensure DB path still the same
+        obj.refresh_from_db()
+        self.assertEqual(obj.file.name, "datasets/csvs/same.csv")
+
+    # Test for FolderRenameView validate new_name
+    def test_folder_rename_invalid_new_name(self):
+        self._login(self.researcher)
+        # Create folder
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/folder/file.csv"
+        obj.save()
+        rename_url = reverse("folder_rename")
+        resp = self.client.post(rename_url, {"source_dir": "folder", "new_name": "con"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("new_name tidak valid.", resp.json()["detail"])
+
+    # Test for FolderRenameView same name
+    def test_folder_rename_same_name(self):
+        self._login(self.researcher)
+        # Create folder
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/folder/file.csv"
+        obj.save()
+        rename_url = reverse("folder_rename")
+        resp = self.client.post(rename_url, {"source_dir": "folder", "new_name": "folder"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("Nama folder tidak berubah.", resp.json()["message"])
+
+    # Test for FolderRenameView if parent_rel
+    def test_folder_rename_with_parent_rel(self):
+        self._login(self.researcher)
+        # Create nested folder
+        upload = self._upload_csv("file.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/parent/subfolder/file.csv"
+        obj.save()
+        rename_url = reverse("folder_rename")
+        resp = self.client.post(rename_url, {"source_dir": "parent/subfolder", "new_name": "newsub"})
+        self.assertEqual(resp.status_code, 200)
+        obj.refresh_from_db()
+        self.assertIn("newsub", obj.file.name)
+
+    # Test for FolderRenameView duplicate folder
+    def test_folder_rename_duplicate_folder(self):
+        self._login(self.researcher)
+        # Create two folders
+        upload1 = self._upload_csv("f1.csv")
+        obj1 = CSV.objects.get(pk=upload1.json()["id"])
+        obj1.file.name = "datasets/csvs/folder1/f1.csv"
+        obj1.save()
+        upload2 = self._upload_csv("f2.csv")
+        obj2 = CSV.objects.get(pk=upload2.json()["id"])
+        obj2.file.name = "datasets/csvs/folder2/f2.csv"
+        obj2.save()
+        rename_url = reverse("folder_rename")
+        resp = self.client.post(rename_url, {"source_dir": "folder1", "new_name": "folder2"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Folder dengan nama ini sudah ada di direktori.", resp.json()["detail"])
+
+    # Tests for supabase_delete.py
+    def test_delete_supabase_file_none_url(self):
+        from .utility.supabase_delete import delete_supabase_file
+        result = delete_supabase_file(None)
+        self.assertFalse(result)
+
+    def test_delete_supabase_file_empty_url(self):
+        from .utility.supabase_delete import delete_supabase_file
+        result = delete_supabase_file("")
+        self.assertFalse(result)
+
+    def test_delete_supabase_file_missing_env(self):
+        from .utility.supabase_delete import delete_supabase_file
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = delete_supabase_file("http://example.com/file.csv")
+            self.assertFalse(result)
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    def test_delete_supabase_file_success(self, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_client = mock.Mock()
+        mock_storage = mock.Mock()
+        mock_client.storage.from_.return_value.remove.return_value = {"status": "success"}
+        mock_create_client.return_value = mock_client
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
+            self.assertTrue(result)
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    def test_delete_supabase_file_error_response(self, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_client = mock.Mock()
+        mock_client.storage.from_.return_value.remove.return_value = {"error": "fail"}
+        mock_create_client.return_value = mock_client
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
+            self.assertFalse(result)
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    def test_delete_supabase_file_exception(self, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_create_client.side_effect = Exception("client fail")
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            result = delete_supabase_file("http://example.com/file.csv")
+            self.assertFalse(result)
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    def test_delete_supabase_file_fallback_remove_first_segment(self, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_client = mock.Mock()
+        mock_storage = mock.Mock()
+        mock_client.storage.from_.return_value.remove.return_value = {"status": "success"}
+        mock_create_client.return_value = mock_client
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            # URL with marker but tail does not start with bucket/, triggering fallback
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/other_bucket/path/file.csv")
+            self.assertTrue(result)
+            # Check that remove was called with the path after removing first segment
+            mock_client.storage.from_.assert_called_with("bucket")
+            mock_client.storage.from_().remove.assert_called_with(["path/file.csv"])
+
+    @mock.patch('dataset.utility.supabase_delete.create_client')
+    @mock.patch('dataset.utility.supabase_delete.logger')
+    def test_delete_supabase_file_empty_path_debug(self, mock_logger, mock_create_client):
+        from .utility.supabase_delete import delete_supabase_file
+        mock_create_client.return_value = mock.Mock()
+        with mock.patch.dict(os.environ, {
+            "SUPABASE_URL": "url",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SUPABASE_BUCKET_CSV": "bucket"
+        }):
+            # URL that results in empty path after processing
+            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/")
+            self.assertFalse(result)
+            # Check that logger.debug was called for empty path
+            mock_logger.debug.assert_called_with("Could not determine storage path from uploaded_url=%r", "http://example.com/storage/v1/object/public/bucket/")
+
+    def test_csvfile_retrieve_destroy_both_storage_and_supabase_exceptions(self):
+        """
+        Ensure both except branches in CSVFileRetrieveDestroyView.perform_destroy run:
+        - storage.delete(...) raises -> storage except block
+        - delete_supabase_file(...) raises -> supabase except block
+        """
+        self._login(self.researcher)
+
+        # Create an object with file and uploaded_url
+        obj = CSV.objects.create(
+            name="broken",
+            file="datasets/csvs/broken.csv",
+            uploaded_url="http://example.com/broken.csv"
+        )
+
+        detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
+
+        # Patch the storage delete used by the instance (class-level) to raise,
+        # and patch the symbol used by the view (dataset.views.delete_supabase_file)
+        with mock.patch.object(
+            obj.file.storage.__class__,
+            "delete",
+            side_effect=Exception("storage delete failed"),
+        ), mock.patch(
+            "dataset.views.delete_supabase_file",
+            side_effect=Exception("supabase delete failed"),
+        ):
+            resp = self.client.delete(detail_url)
+            self.assertIn(resp.status_code, (200, 204))
+
+        # DB record must still be removed
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())
+
+
+    def test_folder_delete_supabase_exception_only(self):
+        """
+        Ensure the except block in FolderDeleteView around delete_supabase_file(...) runs.
+        Patch the function where the view references it (dataset.views.delete_supabase_file).
+        """
+        self._login(self.researcher)
+
+        # Upload a file and place it inside a folder so folder delete will find it
+        upload = self._upload_csv("folder_fail.csv")
+        obj = CSV.objects.get(pk=upload.json()["id"])
+        obj.file.name = "datasets/csvs/folder_fail/folder_fail.csv"
+        obj.uploaded_url = "http://example.com/folder_fail.csv"
+        obj.save()
+
+        delete_url = reverse("folder_delete")
+
+        # Patch the function name in dataset.views (where the view calls it)
+        with mock.patch(
+            "dataset.views.delete_supabase_file",
+            side_effect=Exception("supabase failure"),
+        ):
+            resp = self.client.delete(
+                delete_url,
+                json.dumps({"source_dir": "folder_fail"}),
+                content_type="application/json",
+            )
+
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertIn("deleted_files", data)
+            self.assertIn(obj.id, data["deleted_files"])
+
+        # DB record should have been removed regardless of supabase failure
+        self.assertFalse(CSV.objects.filter(pk=obj.id).exists())

@@ -2,6 +2,7 @@ import os
 from io import BytesIO
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Lower
 
 
 class _VirtualStorage:
@@ -196,3 +197,67 @@ class CSV(models.Model):
 
     def __str__(self):
         return self.name
+
+    def save(self, *args, **kwargs):
+        """
+        On create, if a file with the same stored `file` path exists
+        (case-insensitive), automatically rename the new file by appending
+        an incrementing suffix before the extension: `name_2.csv`, `name_3.csv`, etc.
+
+        The directory portion (e.g. `datasets/csvs/folder/`) is preserved.
+        """
+        # Only enforce on create (no PK yet). For updates we assume callers
+        # perform necessary checks (views handle rename/move collisions).
+        if not self.pk:
+            try:
+                raw_name = getattr(self.file, 'name') or str(self.file)
+            except Exception:
+                raw_name = str(getattr(self, 'file', '') or '')
+
+            if raw_name:
+                # Normalize separators and strip leading slashes
+                v = raw_name.replace('\\', '/').lstrip('/')
+
+                # Remove leading datasets prefix for relative handling
+                prefix = 'datasets/csvs/'
+                if v.lower().startswith(prefix):
+                    rel = v[len(prefix):]
+                else:
+                    rel = v
+
+                # Split directory and base name
+                if '/' in rel:
+                    dirpart, basename = rel.rsplit('/', 1)
+                else:
+                    dirpart, basename = '', rel
+
+                name_root, ext = os.path.splitext(basename)
+                if ext is None:
+                    ext = ''
+
+                # Start with provided name; if it collides, append _2, _3, ...
+                candidate = basename
+                counter = 2
+                while True:
+                    # Build candidate full stored path
+                    candidate_rel = f"{dirpart}/{candidate}" if dirpart else candidate
+                    candidate_full = f"{prefix}{candidate_rel}"
+
+                    lower_q = CSV.objects.annotate(lower_file=Lower('file'))
+                    # Check for exact file collision (case-insensitive)
+                    file_conflict = lower_q.filter(lower_file__exact=candidate_full.lower()).exists()
+                    # Also check if a folder exists with the same name (i.e. any entry startswith candidate + '/')
+                    folder_prefix = candidate_full.rstrip('/') + '/'
+                    folder_conflict = lower_q.filter(lower_file__startswith=folder_prefix.lower()).exists()
+
+                    if not file_conflict and not folder_conflict:
+                        # No collision; assign and break
+                        # Assign via descriptor path-aware assignment
+                        self.file = candidate_full
+                        break
+
+                    # Collision -> prepare next candidate
+                    candidate = f"{name_root}_{counter}{ext}"
+                    counter += 1
+
+        super().save(*args, **kwargs)
