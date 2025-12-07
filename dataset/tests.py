@@ -1391,7 +1391,7 @@ class DatasetFileManagementTests(TestCase):
         mock_create_client.return_value = mock_client
         with mock.patch.dict(os.environ, {
             "SUPABASE_URL": "url",
-            "SUPABASE_KEY": "key",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
@@ -1405,7 +1405,7 @@ class DatasetFileManagementTests(TestCase):
         mock_create_client.return_value = mock_client
         with mock.patch.dict(os.environ, {
             "SUPABASE_URL": "url",
-            "SUPABASE_KEY": "key",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
@@ -1417,7 +1417,7 @@ class DatasetFileManagementTests(TestCase):
         mock_create_client.side_effect = Exception("client fail")
         with mock.patch.dict(os.environ, {
             "SUPABASE_URL": "url",
-            "SUPABASE_KEY": "key",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             result = delete_supabase_file("http://example.com/file.csv")
@@ -1432,7 +1432,7 @@ class DatasetFileManagementTests(TestCase):
         mock_create_client.return_value = mock_client
         with mock.patch.dict(os.environ, {
             "SUPABASE_URL": "url",
-            "SUPABASE_KEY": "key",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             # URL with marker but tail does not start with bucket/, triggering fallback
@@ -1449,7 +1449,7 @@ class DatasetFileManagementTests(TestCase):
         mock_create_client.return_value = mock.Mock()
         with mock.patch.dict(os.environ, {
             "SUPABASE_URL": "url",
-            "SUPABASE_KEY": "key",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             # URL that results in empty path after processing
