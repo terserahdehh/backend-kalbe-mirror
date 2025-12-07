@@ -432,8 +432,6 @@ class CSVModelTests(TestCase):
         csv.__dict__['file'] = BadFileObj()
 
         # Monkeypatch the descriptor temporarily to raise on getattr
-        field = CSV._meta.get_field('file')
-        descriptor = field  # VirtualFileField instance
         # Actually, CSV.save uses getattr(self.file, 'name'), which triggers _VirtualFileDescriptor.__get__
         # So we must access self.__dict__['file'] inside CSV.save to force the exception safely
         # Our setup with __dict__['file'] ensures that getattr(self.file, 'name') raises

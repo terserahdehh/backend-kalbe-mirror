@@ -41,7 +41,7 @@ def save_converted_csv(name, json_data, file_obj=None):
     """
     try:
         # Convert JSON to CSV bytes
-        csv_bytes = json_to_csv_bytes(json_data)
+        json_to_csv_bytes(json_data)
 
         # We do not store the physical file locally. Store only the filename/path
         # The VirtualFileField on CSV will normalize the stored value to
@@ -84,7 +84,7 @@ def update_converted_csv(instance: CSV, name: str, json_data):
     """
     try:
         # convert
-        csv_bytes = json_to_csv_bytes(json_data)
+        json_to_csv_bytes(json_data)
         filename = f"{name}.csv"
 
         # update fields — do not attempt to save local file contents.

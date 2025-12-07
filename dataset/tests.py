@@ -180,7 +180,7 @@ class DatasetFileManagementTests(TestCase):
         self.assertEqual(upload_resp.status_code, 201)
         obj_id = upload_resp.json()["id"]
         obj = CSV.objects.get(pk=obj_id)
-        old_name = self._resolve_storage_name(obj, upload_resp)
+        self._resolve_storage_name(obj, upload_resp)
         # If no local storage exists this will be false; tests assert DB path updated below
         # Move to new dir
         move_url = reverse("csvfile_move", kwargs={"pk": obj_id})
@@ -462,7 +462,6 @@ class DatasetFileManagementTests(TestCase):
         self.assertEqual(upload_resp.status_code, 201)
         obj_id = upload_resp.json()["id"]
         obj = CSV.objects.get(pk=obj_id)
-        file_name = obj.file.name
         # Patch the storage on the wrapper (not default_storage) to raise when delete is called
         from save_to_database.models import _VirtualStorage
         with mock.patch.object(obj.file.storage.__class__, 'delete', side_effect=Exception("storage fail")):
@@ -480,7 +479,7 @@ class DatasetFileManagementTests(TestCase):
         self.assertEqual(upload_resp.status_code, 201)
         obj_id = upload_resp.json()["id"]
         obj = CSV.objects.get(pk=obj_id)
-        old_name = self._resolve_storage_name(obj, upload_resp)
+        self._resolve_storage_name(obj, upload_resp)
         # Move to root dir by setting target_dir='/'
         move_url = reverse("csvfile_move", kwargs={"pk": obj_id})
         move_resp = self.client.post(move_url, {"target_dir": "/"})
@@ -491,7 +490,6 @@ class DatasetFileManagementTests(TestCase):
         self.assertTrue((data.get("file_path") or obj.file.name).startswith("datasets/csvs/"))
         # Refresh obj
         obj.refresh_from_db()
-        new_name = obj.file.name
         # Check it's in root (dirname should be datasets/csvs)
         self.assertEqual(os.path.dirname(obj.file.name), "datasets/csvs")
 
@@ -641,7 +639,7 @@ class DatasetFileManagementTests(TestCase):
         self.assertEqual(upload_resp.status_code, 201)
         obj_id = upload_resp.json()["id"]
         obj = CSV.objects.get(pk=obj_id)
-        old_name = self._resolve_storage_name(obj, upload_resp)
+        self._resolve_storage_name(obj, upload_resp)
         # Rename file
         rename_url = reverse("csvfile_rename", kwargs={"pk": obj_id})
         rename_resp = self.client.post(rename_url, {"new_name": "newname.csv"})
@@ -811,8 +809,7 @@ class DatasetFileManagementTests(TestCase):
     def test_move_file_to_duplicate_name_returns_400(self):
         self._login(self.researcher)
         # Upload two files with different names
-        upload1 = self._upload_csv("file1.csv")
-        id1 = upload1.json()["id"]
+        self._upload_csv("file1.csv")
         upload2 = self._upload_csv("file2.csv")
         id2 = upload2.json()["id"]
         # Create a target directory where a file with the same filename already exists
@@ -881,7 +878,7 @@ class DatasetFileManagementTests(TestCase):
         # Bypass the save() method's duplicate detection by using update_or_create
         target_file_path = "datasets/csvs/source"
         # First create with a different name to avoid duplicate detection
-        conflict_obj, created = CSV.objects.update_or_create(
+        conflict_obj, _ = CSV.objects.update_or_create(
             name="source",
             defaults={'file': 'datasets/csvs/temp'}
         )
@@ -973,8 +970,7 @@ class DatasetFileManagementTests(TestCase):
     def test_rename_file_case_insensitive_duplicate(self):
         self._login(self.researcher)
         # Upload two files
-        upload1 = self._upload_csv("file1.csv")
-        id1 = upload1.json()["id"]
+        self._upload_csv("file1.csv")
         upload2 = self._upload_csv("file2.csv")
         id2 = upload2.json()["id"]
         # Create a DB record with a different case to ensure case-insensitive conflict
@@ -1176,7 +1172,7 @@ class DatasetFileManagementTests(TestCase):
         upload = self._upload_csv("test.csv")
         obj_id = upload.json()["id"]
         obj = CSV.objects.get(pk=obj_id)
-        obj.uploaded_url = "http://example.com/file.csv"  # Set uploaded_url
+        obj.uploaded_url = "https://example.com/file.csv"  # Set uploaded_url
         obj.save()
         detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj_id})
         with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
@@ -1189,7 +1185,7 @@ class DatasetFileManagementTests(TestCase):
         # storage.delete and delete_supabase_file to raise so both except
         # branches in perform_destroy are executed.
         self._login(self.researcher)
-        obj = CSV.objects.create(name="both", file="datasets/csvs/both.csv", uploaded_url="http://example.com/both.csv")
+        obj = CSV.objects.create(name="both", file="datasets/csvs/both.csv", uploaded_url="https://example.com/both.csv")
         detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
 
         # Patch the instance's storage.delete to raise and also patch supabase delete
@@ -1215,7 +1211,6 @@ class DatasetFileManagementTests(TestCase):
         self._login(self.researcher)
         upload = self._upload_csv("test.csv")
         obj_id = upload.json()["id"]
-        obj = CSV.objects.get(pk=obj_id)
         # Move to same dir (root)
         move_url = reverse("csvfile_move", kwargs={"pk": obj_id})
         resp = self.client.post(move_url, {"target_dir": ""})
@@ -1253,7 +1248,7 @@ class DatasetFileManagementTests(TestCase):
         upload = self._upload_csv("file.csv")
         obj = CSV.objects.get(pk=upload.json()["id"])
         obj.file.name = "datasets/csvs/del_dir/file.csv"
-        obj.uploaded_url = "http://example.com/file.csv"
+        obj.uploaded_url = "https://example.com/file.csv"
         obj.save()
         delete_url = reverse("folder_delete")
         with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
@@ -1379,14 +1374,13 @@ class DatasetFileManagementTests(TestCase):
     def test_delete_supabase_file_missing_env(self):
         from .utility.supabase_delete import delete_supabase_file
         with mock.patch.dict(os.environ, {}, clear=True):
-            result = delete_supabase_file("http://example.com/file.csv")
+            result = delete_supabase_file("https://example.com/file.csv")
             self.assertFalse(result)
 
     @mock.patch('dataset.utility.supabase_delete.create_client')
     def test_delete_supabase_file_success(self, mock_create_client):
         from .utility.supabase_delete import delete_supabase_file
         mock_client = mock.Mock()
-        mock_storage = mock.Mock()
         mock_client.storage.from_.return_value.remove.return_value = {"status": "success"}
         mock_create_client.return_value = mock_client
         with mock.patch.dict(os.environ, {
@@ -1394,7 +1388,7 @@ class DatasetFileManagementTests(TestCase):
             "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
-            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
+            result = delete_supabase_file("https://example.com/storage/v1/object/public/bucket/path/file.csv")
             self.assertTrue(result)
 
     @mock.patch('dataset.utility.supabase_delete.create_client')
@@ -1408,7 +1402,7 @@ class DatasetFileManagementTests(TestCase):
             "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
-            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/path/file.csv")
+            result = delete_supabase_file("https://example.com/storage/v1/object/public/bucket/path/file.csv")
             self.assertFalse(result)
 
     @mock.patch('dataset.utility.supabase_delete.create_client')
@@ -1420,14 +1414,13 @@ class DatasetFileManagementTests(TestCase):
             "SUPABASE_SERVICE_ROLE_KEY": "key",
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
-            result = delete_supabase_file("http://example.com/file.csv")
+            result = delete_supabase_file("https://example.com/file.csv")
             self.assertFalse(result)
 
     @mock.patch('dataset.utility.supabase_delete.create_client')
     def test_delete_supabase_file_fallback_remove_first_segment(self, mock_create_client):
         from .utility.supabase_delete import delete_supabase_file
         mock_client = mock.Mock()
-        mock_storage = mock.Mock()
         mock_client.storage.from_.return_value.remove.return_value = {"status": "success"}
         mock_create_client.return_value = mock_client
         with mock.patch.dict(os.environ, {
@@ -1436,7 +1429,7 @@ class DatasetFileManagementTests(TestCase):
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             # URL with marker but tail does not start with bucket/, triggering fallback
-            result = delete_supabase_file("http://example.com/storage/v1/object/public/other_bucket/path/file.csv")
+            result = delete_supabase_file("https://example.com/storage/v1/object/public/other_bucket/path/file.csv")
             self.assertTrue(result)
             # Check that remove was called with the path after removing first segment
             mock_client.storage.from_.assert_called_with("bucket")
@@ -1453,10 +1446,10 @@ class DatasetFileManagementTests(TestCase):
             "SUPABASE_BUCKET_CSV": "bucket"
         }):
             # URL that results in empty path after processing
-            result = delete_supabase_file("http://example.com/storage/v1/object/public/bucket/")
+            result = delete_supabase_file("https://example.com/storage/v1/object/public/bucket/")
             self.assertFalse(result)
             # Check that logger.debug was called for empty path
-            mock_logger.debug.assert_called_with("Could not determine storage path from uploaded_url=%r", "http://example.com/storage/v1/object/public/bucket/")
+            mock_logger.debug.assert_called_with("Could not determine storage path from uploaded_url=%r", "https://example.com/storage/v1/object/public/bucket/")
 
     def test_csvfile_retrieve_destroy_both_storage_and_supabase_exceptions(self):
         """
@@ -1470,7 +1463,7 @@ class DatasetFileManagementTests(TestCase):
         obj = CSV.objects.create(
             name="broken",
             file="datasets/csvs/broken.csv",
-            uploaded_url="http://example.com/broken.csv"
+            uploaded_url="https://example.com/broken.csv"
         )
 
         detail_url = reverse("csvfile_detail_destroy", kwargs={"pk": obj.id})
@@ -1503,7 +1496,7 @@ class DatasetFileManagementTests(TestCase):
         upload = self._upload_csv("folder_fail.csv")
         obj = CSV.objects.get(pk=upload.json()["id"])
         obj.file.name = "datasets/csvs/folder_fail/folder_fail.csv"
-        obj.uploaded_url = "http://example.com/folder_fail.csv"
+        obj.uploaded_url = "https://example.com/folder_fail.csv"
         obj.save()
 
         delete_url = reverse("folder_delete")

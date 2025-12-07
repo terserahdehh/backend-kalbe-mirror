@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models.functions import Lower
 
+PATH_PREFIX = "datasets/csvs/"
 
 class _VirtualStorage:
     """A minimal storage-compatible object used by the virtual file wrapper.
@@ -20,11 +21,11 @@ class _VirtualStorage:
             raise ValueError("No name provided")
         return settings.MEDIA_URL + name if hasattr(settings, 'MEDIA_URL') else name
 
-    def delete(self, name):
+    def delete(self, _name):
         # no-op: physical media should not be modified by local storage
         return
 
-    def exists(self, name):
+    def exists(self, _name):
         # Always say False to indicate there is no local file
         return False
 
@@ -102,7 +103,7 @@ class VirtualFieldFile:
         # Size is unknown locally; return 0 or cached value if provided
         return self.instance.__dict__.get(f"_{self.field.name}_size", 0)
 
-    def open(self, mode='rb'):
+    def open(self, _mode='rb'):
         # There is no local file to open. Return an empty BytesIO to avoid errors
         # in callers that expect a file-like object.
         return BytesIO()
@@ -163,7 +164,7 @@ class _VirtualFileDescriptor:
             raw = str(value)
 
         v = raw.replace('\\', '/').lstrip('/')
-        if v and not v.startswith('datasets/csvs/'):
+        if v and not v.startswith(PATH_PREFIX):
             v = f'datasets/csvs/{v}'
 
         # Always store the normalized string
@@ -184,6 +185,70 @@ class VirtualFileField(models.CharField):
         setattr(cls, name, _VirtualFileDescriptor(self))
 
 
+def _safe_file_name(file_field) -> str:
+    """Safely extract the file name from a FileField-like object."""
+    try:
+        return getattr(file_field, "name") or str(file_field)
+    except Exception:
+        return str(file_field or "")
+
+
+def _split_relative_path(raw_name: str, prefix: str) -> tuple[str, str]:
+    """
+    Normalize path, strip prefix, and return (dir_part, base_name).
+    """
+    normalized = raw_name.replace("\\", "/").lstrip("/")
+
+    if normalized.lower().startswith(prefix):
+        normalized = normalized[len(prefix):]
+
+    if "/" in normalized:
+        return normalized.rsplit("/", 1)
+
+    return "", normalized
+
+
+def _has_path_collision(candidate_full: str) -> bool:
+    """
+    Check for case-insensitive file collision or folder collision.
+    """
+    lower_candidate = candidate_full.lower()
+    lower_q = CSV.objects.annotate(lower_file=Lower("file"))
+
+    file_exists = lower_q.filter(
+        lower_file__exact=lower_candidate
+    ).exists()
+
+    folder_exists = lower_q.filter(
+        lower_file__startswith=f"{lower_candidate.rstrip('/')}/"
+    ).exists()
+
+    return file_exists or folder_exists
+
+
+def _generate_unique_filename(
+    prefix: str,
+    dirpart: str,
+    basename: str,
+) -> str:
+    """
+    Generate a unique stored filename by appending _2, _3, etc. if needed.
+    """
+    name_root, ext = os.path.splitext(basename)
+    counter = 2
+    candidate = basename
+
+    while True:
+        rel = f"{dirpart}/{candidate}" if dirpart else candidate
+        full_path = f"{prefix}{rel}"
+
+        if not _has_path_collision(full_path):
+            return full_path
+
+        candidate = f"{name_root}_{counter}{ext}"
+        counter += 1
+
+
 class CSV(models.Model):
     id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=255)
@@ -192,7 +257,6 @@ class CSV(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     source_json = models.JSONField(blank=True, null=True)
     record_count = models.IntegerField(default=0)
-    notes = models.TextField(blank=True, null=True)
     uploaded_url = models.URLField(blank=True, null=True)
 
     def __str__(self):
@@ -202,62 +266,16 @@ class CSV(models.Model):
         """
         On create, if a file with the same stored `file` path exists
         (case-insensitive), automatically rename the new file by appending
-        an incrementing suffix before the extension: `name_2.csv`, `name_3.csv`, etc.
-
-        The directory portion (e.g. `datasets/csvs/folder/`) is preserved.
+        an incrementing suffix before the extension.
         """
-        # Only enforce on create (no PK yet). For updates we assume callers
-        # perform necessary checks (views handle rename/move collisions).
+        # Only enforce uniqueness on create
         if not self.pk:
-            try:
-                raw_name = getattr(self.file, 'name') or str(self.file)
-            except Exception:
-                raw_name = str(getattr(self, 'file', '') or '')
-
+            raw_name = _safe_file_name(self.file)
             if raw_name:
-                # Normalize separators and strip leading slashes
-                v = raw_name.replace('\\', '/').lstrip('/')
-
-                # Remove leading datasets prefix for relative handling
-                prefix = 'datasets/csvs/'
-                if v.lower().startswith(prefix):
-                    rel = v[len(prefix):]
-                else:
-                    rel = v
-
-                # Split directory and base name
-                if '/' in rel:
-                    dirpart, basename = rel.rsplit('/', 1)
-                else:
-                    dirpart, basename = '', rel
-
-                name_root, ext = os.path.splitext(basename)
-                if ext is None:
-                    ext = ''
-
-                # Start with provided name; if it collides, append _2, _3, ...
-                candidate = basename
-                counter = 2
-                while True:
-                    # Build candidate full stored path
-                    candidate_rel = f"{dirpart}/{candidate}" if dirpart else candidate
-                    candidate_full = f"{prefix}{candidate_rel}"
-
-                    lower_q = CSV.objects.annotate(lower_file=Lower('file'))
-                    # Check for exact file collision (case-insensitive)
-                    file_conflict = lower_q.filter(lower_file__exact=candidate_full.lower()).exists()
-                    # Also check if a folder exists with the same name (i.e. any entry startswith candidate + '/')
-                    folder_prefix = candidate_full.rstrip('/') + '/'
-                    folder_conflict = lower_q.filter(lower_file__startswith=folder_prefix.lower()).exists()
-
-                    if not file_conflict and not folder_conflict:
-                        # No collision; assign and break
-                        # Assign via descriptor path-aware assignment
-                        self.file = candidate_full
-                        break
-
-                    # Collision -> prepare next candidate
-                    candidate = f"{name_root}_{counter}{ext}"
-                    counter += 1
+                dirpart, basename = _split_relative_path(raw_name, PATH_PREFIX)
+                unique_path = _generate_unique_filename(
+                    PATH_PREFIX, dirpart, basename
+                )
+                self.file = unique_path
 
         super().save(*args, **kwargs)

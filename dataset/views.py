@@ -121,69 +121,73 @@ def normalize_directory_path(path):
     return normalized.strip('/')
 
 
+def _get_child_directories(prefix: str) -> set[str]:
+    """
+    Return immediate child directory names under a given storage prefix,
+    derived from CSV.file entries.
+    """
+    search_prefix = f"{prefix}/"
+    qs = CSV.objects.filter(file__startswith=search_prefix).values_list(
+        'file', flat=True
+    )
+
+    if not qs.exists():
+        return set()
+
+    children = set()
+    base_len = len(search_prefix)
+
+    for file_path in qs:
+        if len(file_path) <= base_len:
+            continue
+
+        remainder = file_path[base_len:]
+        if '/' in remainder:
+            child = remainder.split('/', 1)[0]
+            if child:
+                children.add(child)
+
+    return children
+
+
+def _match_case_insensitive(target: str, candidates: set[str]) -> str | None:
+    """Return the matching candidate if a case-insensitive match exists."""
+    target_lower = target.lower()
+    for candidate in candidates:
+        if candidate.lower() == target_lower:
+            return candidate
+    return None
+
+
 def match_existing_directory_case(target_dir: str) -> str:
     """
     Given a target directory like 'HELLO/world/track', attempt to match each
     path segment to existing directories recorded in the DB (case-insensitive)
     and return a new path where segments that already exist use the stored
-    capitalization. If a segment does not exist at that level, it is kept as-is.
-
-    This inspects `CSV.file` entries which store paths like
-    'datasets/csvs/hello/World/file.csv' and derives folder names from them.
+    capitalization.
     """
     if not target_dir:
-        return ''
+        return ""
 
-    normalized = normalize_directory_path(target_dir)
-    parts = normalized.split('/')
+    parts = normalize_directory_path(target_dir).split("/")
+    adjusted_parts: list[str] = []
+    current_prefix = "datasets/csvs"
 
-    adjusted_parts = []
-    # start from the datasets/csvs root which is where CSV.file entries live
-    current_prefix = 'datasets/csvs'
+    for index, part in enumerate(parts):
+        child_dirs = _get_child_directories(current_prefix)
 
-    for part in parts:
-        search_prefix = current_prefix + '/'
-        # get candidate file paths under this prefix
-        qs = CSV.objects.filter(file__startswith=search_prefix).values_list('file', flat=True)
-        if not qs.exists():
-            # No existing entries under this prefix, keep remaining parts as-is
-            adjusted_parts.extend(parts[len(adjusted_parts):])
+        if not child_dirs:
+            # No known subdirectories here → keep remainder as-is
+            adjusted_parts.extend(parts[index:])
             break
 
-        # collect immediate child folder names under this prefix
-        child_names = set()
-        sp_len = len(search_prefix)
-        for fp in qs:
-            if len(fp) <= sp_len:
-                continue
-            remainder = fp[sp_len:]
-            if '/' in remainder:
-                child = remainder.split('/', 1)[0]
-                if child:
-                    child_names.add(child)
+        matched = _match_case_insensitive(part, child_dirs)
+        chosen = matched or part
 
-        if not child_names:
-            # No subfolders under this prefix; keep remaining parts as-is
-            adjusted_parts.extend(parts[len(adjusted_parts):])
-            break
+        adjusted_parts.append(chosen)
+        current_prefix = f"{current_prefix}/{chosen}"
 
-        # Try to find a case-insensitive match among child names
-        match = None
-        target_lower = part.lower()
-        for child in child_names:
-            if child.lower() == target_lower:
-                match = child
-                break
-
-        if match:
-            adjusted_parts.append(match)
-            current_prefix = f"{current_prefix}/{match}"
-        else:
-            # No existing child matches case-insensitively; use provided segment
-            adjusted_parts.append(part)
-            current_prefix = f"{current_prefix}/{part}"
-
-    return '/'.join(adjusted_parts)
+    return "/".join(adjusted_parts)
 
 
 class CSVFileListCreateView(generics.ListCreateAPIView):
@@ -445,12 +449,7 @@ class FolderRenameView(generics.GenericAPIView):
 
         # Don't rename if it's the same name
         if source_dir == new_name:
-            return Response({"updated_files": [], "message": f"Nama folder tidak berubah."})
-
-        # full filesystem paths
-        full_source_dir = os.path.join(settings.MEDIA_ROOT, 'datasets/csvs', source_dir)
-        parent_dir = os.path.dirname(full_source_dir)
-        full_target_dir = os.path.join(parent_dir, new_name)
+            return Response({"updated_files": [], "message": "Nama folder tidak berubah."})
 
         # Compute the parent-relative portion of the source_dir so we can
         # perform DB checks and updates scoped to the same parent (siblings only).
