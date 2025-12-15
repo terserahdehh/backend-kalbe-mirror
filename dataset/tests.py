@@ -8,6 +8,7 @@ from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, Client
+from urllib.parse import quote
 from django.urls import reverse
 from django.core.files.storage import default_storage
 import unittest.mock as mock
@@ -571,7 +572,8 @@ class DatasetFileManagementTests(TestCase):
         obj2.save()
         # Now delete folder
         delete_url = reverse("folder_delete")
-        delete_resp = self.client.delete(delete_url, json.dumps({"source_dir": source_dir}), content_type='application/json')
+        delete_url_with_param = f"{delete_url}?source_dir={quote(source_dir)}"
+        delete_resp = self.client.delete(delete_url_with_param)
         self.assertEqual(delete_resp.status_code, 200)
         data = delete_resp.json()
         self.assertIn("deleted_files", data)
@@ -584,20 +586,23 @@ class DatasetFileManagementTests(TestCase):
 
     def test_folder_delete_unauthenticated_forbidden(self):
         delete_url = reverse("folder_delete")
-        resp = self.client.delete(delete_url, json.dumps({"source_dir": "some_dir"}), content_type='application/json')
+        delete_url_with_param = f"{delete_url}?source_dir={quote('some_dir')}"
+        resp = self.client.delete(delete_url_with_param)
         self.assertEqual(resp.status_code, 403)
 
     def test_folder_delete_missing_source_dir_400(self):
         self._login(self.researcher)
         delete_url = reverse("folder_delete")
-        resp = self.client.delete(delete_url, json.dumps({}), content_type='application/json')
+        # No query parameter provided -> should return 400
+        resp = self.client.delete(delete_url)
         self.assertEqual(resp.status_code, 400)
         self.assertIn("source_dir diperlukan", resp.json()["detail"])
 
     def test_folder_delete_no_files_404(self):
         self._login(self.researcher)
         delete_url = reverse("folder_delete")
-        resp = self.client.delete(delete_url, json.dumps({"source_dir": "empty_dir"}), content_type='application/json')
+        delete_url_with_param = f"{delete_url}?source_dir={quote('empty_dir')}"
+        resp = self.client.delete(delete_url_with_param)
         self.assertEqual(resp.status_code, 404)
         self.assertIn("Tidak ada berkas yang ditemukan", resp.json()["detail"])
 
@@ -621,7 +626,8 @@ class DatasetFileManagementTests(TestCase):
         # Patch storage.delete on the wrapper to raise an exception to hit the except Exception: pass branch
         with mock.patch.object(obj.file.storage.__class__, 'delete', side_effect=Exception("storage fail")):
             delete_url = reverse("folder_delete")
-            delete_resp = self.client.delete(delete_url, json.dumps({"source_dir": source_dir}), content_type='application/json')
+            delete_url_with_param = f"{delete_url}?source_dir={quote(source_dir)}"
+            delete_resp = self.client.delete(delete_url_with_param)
             # Should still return 200 and report the deleted DB record
             self.assertEqual(delete_resp.status_code, 200)
             data = delete_resp.json()
@@ -1252,7 +1258,8 @@ class DatasetFileManagementTests(TestCase):
         obj.save()
         delete_url = reverse("folder_delete")
         with mock.patch('dataset.utility.supabase_delete.delete_supabase_file', side_effect=Exception("supabase fail")):
-            delete_resp = self.client.delete(delete_url, json.dumps({"source_dir": "del_dir"}), content_type='application/json')
+            delete_url_with_param = f"{delete_url}?source_dir={quote("del_dir")}"
+            delete_resp = self.client.delete(delete_url_with_param)
             self.assertEqual(delete_resp.status_code, 200)
             self.assertIn("deleted_files", delete_resp.json())
 
@@ -1506,11 +1513,8 @@ class DatasetFileManagementTests(TestCase):
             "dataset.views.delete_supabase_file",
             side_effect=Exception("supabase failure"),
         ):
-            resp = self.client.delete(
-                delete_url,
-                json.dumps({"source_dir": "folder_fail"}),
-                content_type="application/json",
-            )
+            delete_url_with_param = f"{delete_url}?source_dir={quote("folder_fail")}"
+            resp = self.client.delete(delete_url_with_param)
 
             self.assertEqual(resp.status_code, 200)
             data = resp.json()

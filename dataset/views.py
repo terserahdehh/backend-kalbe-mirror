@@ -342,10 +342,12 @@ class FolderDeleteView(generics.GenericAPIView):
     permission_classes = [IsAuthenticatedAndVerified]
 
     def delete(self, request):
-        source_dir = request.data.get('source_dir')
+        # Expect source_dir as a query parameter (DELETE requests should not have a body)
+        source_dir = request.query_params.get('source_dir')
         if source_dir is None:
             return Response({"detail": "source_dir diperlukan."}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Query params are percent-decoded by Django; normalize the received path
         source_dir = normalize_directory_path(source_dir)
 
         source_prefix = f"datasets/csvs/{source_dir}/"
