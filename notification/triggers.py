@@ -27,7 +27,7 @@ def create_persistent_notification(user, type_, data, job_id=None):
         data=data
     )
 
-def get_notification_title(type_, data):
+def get_notification_title(type_, _data):
     """Generate notification title based on type and data."""
     titles = {
         'ocr.completed': 'Pemrosesan OCR Selesai',

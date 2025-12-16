@@ -2,7 +2,9 @@ import os
 from io import BytesIO
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Lower
 
+PATH_PREFIX = "datasets/csvs/"
 
 class _VirtualStorage:
     """A minimal storage-compatible object used by the virtual file wrapper.
@@ -19,11 +21,11 @@ class _VirtualStorage:
             raise ValueError("No name provided")
         return settings.MEDIA_URL + name if hasattr(settings, 'MEDIA_URL') else name
 
-    def delete(self, name):
+    def delete(self, _name):
         # no-op: physical media should not be modified by local storage
         return
 
-    def exists(self, name):
+    def exists(self, _name):
         # Always say False to indicate there is no local file
         return False
 
@@ -101,7 +103,7 @@ class VirtualFieldFile:
         # Size is unknown locally; return 0 or cached value if provided
         return self.instance.__dict__.get(f"_{self.field.name}_size", 0)
 
-    def open(self, mode='rb'):
+    def open(self, _mode='rb'):
         # There is no local file to open. Return an empty BytesIO to avoid errors
         # in callers that expect a file-like object.
         return BytesIO()
@@ -162,7 +164,7 @@ class _VirtualFileDescriptor:
             raw = str(value)
 
         v = raw.replace('\\', '/').lstrip('/')
-        if v and not v.startswith('datasets/csvs/'):
+        if v and not v.startswith(PATH_PREFIX):
             v = f'datasets/csvs/{v}'
 
         # Always store the normalized string
@@ -183,6 +185,70 @@ class VirtualFileField(models.CharField):
         setattr(cls, name, _VirtualFileDescriptor(self))
 
 
+def _safe_file_name(file_field) -> str:
+    """Safely extract the file name from a FileField-like object."""
+    try:
+        return getattr(file_field, "name") or str(file_field)
+    except Exception:
+        return str(file_field or "")
+
+
+def _split_relative_path(raw_name: str, prefix: str) -> tuple[str, str]:
+    """
+    Normalize path, strip prefix, and return (dir_part, base_name).
+    """
+    normalized = raw_name.replace("\\", "/").lstrip("/")
+
+    if normalized.lower().startswith(prefix):
+        normalized = normalized[len(prefix):]
+
+    if "/" in normalized:
+        return normalized.rsplit("/", 1)
+
+    return "", normalized
+
+
+def _has_path_collision(candidate_full: str) -> bool:
+    """
+    Check for case-insensitive file collision or folder collision.
+    """
+    lower_candidate = candidate_full.lower()
+    lower_q = CSV.objects.annotate(lower_file=Lower("file"))
+
+    file_exists = lower_q.filter(
+        lower_file__exact=lower_candidate
+    ).exists()
+
+    folder_exists = lower_q.filter(
+        lower_file__startswith=f"{lower_candidate.rstrip('/')}/"
+    ).exists()
+
+    return file_exists or folder_exists
+
+
+def _generate_unique_filename(
+    prefix: str,
+    dirpart: str,
+    basename: str,
+) -> str:
+    """
+    Generate a unique stored filename by appending _2, _3, etc. if needed.
+    """
+    name_root, ext = os.path.splitext(basename)
+    counter = 2
+    candidate = basename
+
+    while True:
+        rel = f"{dirpart}/{candidate}" if dirpart else candidate
+        full_path = f"{prefix}{rel}"
+
+        if not _has_path_collision(full_path):
+            return full_path
+
+        candidate = f"{name_root}_{counter}{ext}"
+        counter += 1
+
+
 class CSV(models.Model):
     id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=255)
@@ -191,8 +257,25 @@ class CSV(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     source_json = models.JSONField(blank=True, null=True)
     record_count = models.IntegerField(default=0)
-    notes = models.TextField(blank=True, null=True)
     uploaded_url = models.URLField(blank=True, null=True)
 
     def __str__(self):
         return self.name
+
+    def save(self, *args, **kwargs):
+        """
+        On create, if a file with the same stored `file` path exists
+        (case-insensitive), automatically rename the new file by appending
+        an incrementing suffix before the extension.
+        """
+        # Only enforce uniqueness on create
+        if not self.pk:
+            raw_name = _safe_file_name(self.file)
+            if raw_name:
+                dirpart, basename = _split_relative_path(raw_name, PATH_PREFIX)
+                unique_path = _generate_unique_filename(
+                    PATH_PREFIX, dirpart, basename
+                )
+                self.file = unique_path
+
+        super().save(*args, **kwargs)
